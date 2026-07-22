@@ -34,7 +34,13 @@ struct BrowserExtensionsToolbarButton: View {
 
             managerButton
         }
-        .task {
+        .task(id: profileID) {
+            actionRefreshTask?.cancel()
+            actionRefreshGeneration &+= 1
+            snapshot = .loading
+            interactionError = nil
+            isLoadingPresentation = false
+            isPresented = false
             await refreshSnapshot()
             for await update in updates() {
                 guard !Task.isCancelled else { return }
@@ -67,6 +73,7 @@ struct BrowserExtensionsToolbarButton: View {
         }
         .onDisappear {
             actionRefreshTask?.cancel()
+            actionRefreshGeneration &+= 1
         }
     }
 
