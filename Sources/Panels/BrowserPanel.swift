@@ -4743,6 +4743,11 @@ final class BrowserPanel: Panel, ObservableObject {
             websiteDataStore: websiteDataStore,
             browserServices: browserServices
         )
+        // The replacement starts with the normal profile configuration. Clear
+        // the previous profile's extension-origin marker before binding so
+        // normal browser bridges are installed, and a restored extension URL
+        // must resolve through the new profile's controller configuration.
+        webExtensionPageBaseURL = nil
         replacement.pageZoom = desiredZoom
         webViewInstanceID = UUID()
         hasCommittedDocumentSinceWebViewReplacement = false; userStoppedLoadSinceWebViewReplacement = false

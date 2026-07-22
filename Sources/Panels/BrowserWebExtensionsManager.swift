@@ -236,6 +236,90 @@ final class BrowserWebExtensionsManager: NSObject {
         let panelID: UUID?
     }
 
+    /// Owns every object WebKit and AppKit can touch while an action popover is
+    /// visible or closing. The manager and token intentionally retain each
+    /// other until the close callback has returned and one main-actor turn has
+    /// completed, so profile/context teardown cannot race deferred KVO cleanup.
+    @MainActor
+    private final class PresentedActionPopup: NSObject, NSPopoverDelegate {
+        let popover: NSPopover
+        let extensionIdentifier: String
+        let panelID: UUID?
+        var invocationKey: ActionInvocationKey?
+        let anchorView: NSView?
+
+        private let action: WKWebExtension.Action
+        private let context: WKWebExtensionContext
+        private let controller: WKWebExtensionController
+        private let tabAdapter: BrowserWebExtensionTabAdapter?
+        private let popupWebView: WKWebView?
+        private let placementLock: BrowserWebExtensionPopupPlacementLock?
+        private var owner: BrowserWebExtensionsManager?
+        private var didBeginCloseCompletion = false
+        private(set) var isLifecycleClose = false
+
+        init(
+            popover: NSPopover,
+            extensionIdentifier: String,
+            panelID: UUID?,
+            invocationKey: ActionInvocationKey?,
+            anchorView: NSView?,
+            action: WKWebExtension.Action,
+            context: WKWebExtensionContext,
+            controller: WKWebExtensionController,
+            tabAdapter: BrowserWebExtensionTabAdapter?,
+            popupWebView: WKWebView?,
+            placementLock: BrowserWebExtensionPopupPlacementLock?,
+            owner: BrowserWebExtensionsManager
+        ) {
+            self.popover = popover
+            self.extensionIdentifier = extensionIdentifier
+            self.panelID = panelID
+            self.invocationKey = invocationKey
+            self.anchorView = anchorView
+            self.action = action
+            self.context = context
+            self.controller = controller
+            self.tabAdapter = tabAdapter
+            self.popupWebView = popupWebView
+            self.placementLock = placementLock
+            self.owner = owner
+            super.init()
+            popover.delegate = self
+        }
+
+        func requestLifecycleClose() {
+            isLifecycleClose = true
+            if popover.isShown {
+                popover.performClose(nil)
+            }
+            if !popover.isShown {
+                beginCloseCompletion(event: nil)
+            }
+        }
+
+        func popoverDidClose(_ notification: Notification) {
+            beginCloseCompletion(event: NSApp.currentEvent)
+        }
+
+        private func beginCloseCompletion(event: NSEvent?) {
+            guard !didBeginCloseCompletion else { return }
+            didBeginCloseCompletion = true
+            placementLock?.stop()
+            owner?.presentedPopupDidClose(self, event: event)
+            Task { @MainActor [self] in
+                // This is an event-loop boundary, not an elapsed-time delay.
+                // It releases WebKit objects only after AppKit returns from the
+                // terminal popover callback.
+                await Task.yield()
+                popover.delegate = nil
+                let retainedOwner = owner
+                owner = nil
+                retainedOwner?.presentedPopupDidQuiesce(self)
+            }
+        }
+    }
+
     private final class WeakPopupWebView {
         weak var webView: WKWebView?
 
@@ -273,6 +357,7 @@ final class BrowserWebExtensionsManager: NSObject {
     private var toolbarPinnedExtensionIdentifiers = Set<String>()
     private var tabAdapters: [UUID: BrowserWebExtensionTabAdapter] = [:]
     private var windowAdapters: [UUID: BrowserWebExtensionWindowAdapter] = [:]
+    private var popupWindowAdapters: [UUID: BrowserWebExtensionPopupWindowAdapter] = [:]
     private var pendingActionInvocations: [ActionInvocationKey: [PendingActionInvocation]] = [:]
     private var lastActionInvocations: [ActionInvocationKey: PendingActionInvocation] = [:]
     private var popupHandoffDeadlineTasks: [ActionInvocationKey: Task<Void, Never>] = [:]
@@ -280,9 +365,11 @@ final class BrowserWebExtensionsManager: NSObject {
     private var expiredPopupHandoffs = Set<ActionInvocationKey>()
     private var dismissedPopupKeys = Set<ActionInvocationKey>()
     private var popupClosuresRequestedByActionButton = Set<ActionInvocationKey>()
-    private var popupKeysByPopover: [ObjectIdentifier: ActionInvocationKey] = [:]
-    private var popupPlacementLocks: [ObjectIdentifier: BrowserWebExtensionPopupPlacementLock] = [:]
+    private var presentedPopups: [ObjectIdentifier: PresentedActionPopup] = [:]
     private var popupWebViews: [String: WeakPopupWebView] = [:]
+#if DEBUG
+    private var debugSyntheticPopupKeys: [ObjectIdentifier: ActionInvocationKey] = [:]
+#endif
     private var actionUpdateFlushTask: Task<Void, Never>?
     private var pendingActionUpdates: [ActionUpdateKey: PendingActionUpdate] = [:]
     private var installTasks: [UUID: Task<BrowserWebExtensionInstallReceipt, any Error>] = [:]
@@ -295,6 +382,10 @@ final class BrowserWebExtensionsManager: NSObject {
     private var pendingPermissionResolutions: [UUID: PendingPermissionResolution] = [:]
     private var permissionPromptTail: Task<Void, Never>?
     private(set) var isShutDown = false
+    private var didFinalizeShutdown = false
+    private var pendingPanelUnregistrations = Set<UUID>()
+    private var shutdownWaiters: [CheckedContinuation<Void, Never>] = []
+    private var popupQuiescenceWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     private struct PendingActionUpdate {
         let action: WKWebExtension.Action?
@@ -440,9 +531,20 @@ final class BrowserWebExtensionsManager: NSObject {
         expiredPopupHandoffs.removeAll()
         dismissedPopupKeys.removeAll()
         popupClosuresRequestedByActionButton.removeAll()
-        popupKeysByPopover.removeAll()
-        for placementLock in popupPlacementLocks.values { placementLock.stop() }
-        popupPlacementLocks.removeAll()
+#if DEBUG
+        debugSyntheticPopupKeys.removeAll()
+#endif
+        for popup in Array(presentedPopups.values) {
+            popup.requestLifecycleClose()
+        }
+        if presentedPopups.isEmpty {
+            finalizeShutdown()
+        }
+    }
+
+    private func finalizeShutdown() {
+        guard isShutDown, !didFinalizeShutdown, presentedPopups.isEmpty else { return }
+        didFinalizeShutdown = true
         popupWebViews.removeAll()
         for context in loadedContexts {
             _ = try? controller.unload(context)
@@ -454,10 +556,30 @@ final class BrowserWebExtensionsManager: NSObject {
         loadErrors.removeAll()
         tabAdapters.removeAll()
         windowAdapters.removeAll()
+        popupWindowAdapters.removeAll()
+        pendingPanelUnregistrations.removeAll()
+        controller.delegate = nil
+        let waiters = shutdownWaiters
+        shutdownWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func waitForShutdownFinalization() async {
+        guard !didFinalizeShutdown else { return }
+        await withCheckedContinuation { continuation in
+            if didFinalizeShutdown {
+                continuation.resume()
+            } else {
+                shutdownWaiters.append(continuation)
+            }
+        }
     }
 
     func shutdownAndRemoveDirectory() async {
         shutdown()
+        await waitForShutdownFinalization()
         await directoryRepository.shutdownAndRemoveDirectory(directory)
     }
 
@@ -880,6 +1002,9 @@ final class BrowserWebExtensionsManager: NSObject {
                 )
             }
             if let previousContext {
+                await closePresentedPopups(
+                    forExtensionIdentifier: previousContext.uniqueIdentifier
+                )
                 try controller.unload(previousContext)
                 loadedContexts.removeAll { $0 === previousContext }
                 managedRecordIDsByContextIdentifier.removeValue(forKey: previousContext.uniqueIdentifier)
@@ -1091,6 +1216,9 @@ final class BrowserWebExtensionsManager: NSObject {
             clearManagedLoadFailure(for: record)
         } else {
             if let context {
+                await closePresentedPopups(
+                    forExtensionIdentifier: context.uniqueIdentifier
+                )
                 try controller.unload(context)
                 loadedContexts.removeAll { $0 === context }
                 managedRecordIDsByContextIdentifier.removeValue(forKey: context.uniqueIdentifier)
@@ -1124,6 +1252,7 @@ final class BrowserWebExtensionsManager: NSObject {
         try requireActive()
         let context = loadedContext(managementID: managementID)
         if let context {
+            await closePresentedPopups(forExtensionIdentifier: context.uniqueIdentifier)
             try controller.unload(context)
             loadedContexts.removeAll { $0 === context }
             managedRecordIDsByContextIdentifier.removeValue(forKey: context.uniqueIdentifier)
@@ -1272,7 +1401,76 @@ final class BrowserWebExtensionsManager: NSObject {
     }
 
     func unregister(panelID: UUID) {
+        guard tabAdapters[panelID] != nil else {
+            clearTransientState(forPanelID: panelID)
+            return
+        }
+        pendingPanelUnregistrations.insert(panelID)
         clearTransientState(forPanelID: panelID)
+        finalizePanelUnregistrationIfPossible(panelID)
+    }
+
+    func registerPopupWindow(
+        _ popup: BrowserPopupWindowController,
+        openerPanelID: UUID?,
+        parentPopupWindowID: UUID?
+    ) {
+        guard !isShutDown, popupWindowAdapters[popup.webExtensionWindowID] == nil else { return }
+        let windowAdapter = BrowserWebExtensionPopupWindowAdapter(
+            ownerID: popup.webExtensionWindowID,
+            popupController: popup
+        )
+        let tabAdapter = BrowserWebExtensionPopupTabAdapter(
+            popupController: popup,
+            windowAdapter: windowAdapter,
+            duplicateTab: { [weak self, weak popup] configuration in
+                guard let self,
+                      let windowAdapter = openerPanelID
+                        .flatMap({ self.tabAdapters[$0]?.windowAdapter })
+                        ?? self.focusedWindowAdapter()
+                        ?? self.orderedWindowAdapters().first else {
+                    throw BrowserWebExtensionNewTabError.creationFailed
+                }
+                return try self.openExtensionTab(
+                    in: windowAdapter,
+                    index: configuration.index,
+                    shouldBeActive: configuration.shouldBeActive,
+                    shouldAddToSelection: configuration.shouldAddToSelection,
+                    url: configuration.url ?? popup?.webView.url,
+                    shouldBePinned: configuration.shouldBePinned,
+                    shouldBeMuted: configuration.shouldBeMuted,
+                    shouldReaderModeBeActive: configuration.shouldReaderModeBeActive
+                )
+            }
+        )
+        if let parentPopupWindowID,
+           let parent = popupWindowAdapters[parentPopupWindowID]?.tabAdapter {
+            tabAdapter.parentTabObject = parent
+        } else if let openerPanelID,
+                  let opener = tabAdapters[openerPanelID] {
+            tabAdapter.parentTabObject = opener
+        }
+        windowAdapter.tabAdapter = tabAdapter
+        popupWindowAdapters[popup.webExtensionWindowID] = windowAdapter
+        controller.didOpenWindow(windowAdapter)
+        controller.didOpenTab(tabAdapter)
+    }
+
+    func unregisterPopupWindow(id: UUID) {
+        guard let windowAdapter = popupWindowAdapters.removeValue(forKey: id) else { return }
+        if let tabAdapter = windowAdapter.tabAdapter {
+            controller.didCloseTab(tabAdapter, windowIsClosing: true)
+        }
+        controller.didCloseWindow(windowAdapter)
+        windowAdapter.tabAdapter = nil
+    }
+
+    private func finalizePanelUnregistrationIfPossible(_ panelID: UUID) {
+        guard pendingPanelUnregistrations.contains(panelID),
+              !presentedPopups.values.contains(where: { $0.panelID == panelID }) else {
+            return
+        }
+        pendingPanelUnregistrations.remove(panelID)
         guard let tabAdapter = tabAdapters.removeValue(forKey: panelID) else { return }
         guard let windowAdapter = tabAdapter.windowAdapter else { return }
         if windowAdapter.lastReportedVisiblePanelIDs.contains(panelID) {
@@ -1296,10 +1494,10 @@ final class BrowserWebExtensionsManager: NSObject {
                 + dismissedPopupKeys.filter { $0.panelID == panelID }
                 + popupClosuresRequestedByActionButton.filter { $0.panelID == panelID }
         )
-        let popoverEntries = popupKeysByPopover.filter { $0.value.panelID == panelID }
+        let popoverEntries = presentedPopups.values.filter { $0.panelID == panelID }
         let extensionIdentifiers = Set(
             invocationKeys.map(\.extensionIdentifier)
-                + popoverEntries.values.map(\.extensionIdentifier)
+                + popoverEntries.map(\.extensionIdentifier)
         )
         for key in invocationKeys {
             popupHandoffDeadlineTasks.removeValue(forKey: key)?.cancel()
@@ -1310,10 +1508,12 @@ final class BrowserWebExtensionsManager: NSObject {
             dismissedPopupKeys.remove(key)
             popupClosuresRequestedByActionButton.remove(key)
         }
-        for popoverID in popoverEntries.keys {
-            popupKeysByPopover.removeValue(forKey: popoverID)
-            popupPlacementLocks.removeValue(forKey: popoverID)?.stop()
+        for popup in popoverEntries {
+            popup.requestLifecycleClose()
         }
+#if DEBUG
+        debugSyntheticPopupKeys = debugSyntheticPopupKeys.filter { $0.value.panelID != panelID }
+#endif
         for identifier in extensionIdentifiers {
             popupWebViews.removeValue(forKey: identifier)
         }
@@ -1341,13 +1541,14 @@ final class BrowserWebExtensionsManager: NSObject {
             dismissedPopupKeys.remove(key)
             popupClosuresRequestedByActionButton.remove(key)
         }
-        let popoverIDs = popupKeysByPopover.compactMap { popoverID, key in
-            key.extensionIdentifier == identifier ? popoverID : nil
+        for popup in presentedPopups.values where popup.extensionIdentifier == identifier {
+            popup.requestLifecycleClose()
         }
-        for popoverID in popoverIDs {
-            popupKeysByPopover.removeValue(forKey: popoverID)
-            popupPlacementLocks.removeValue(forKey: popoverID)?.stop()
+#if DEBUG
+        debugSyntheticPopupKeys = debugSyntheticPopupKeys.filter {
+            $0.value.extensionIdentifier != identifier
         }
+#endif
         popupWebViews.removeValue(forKey: identifier)
         pendingActionUpdates = pendingActionUpdates.filter {
             $0.key.extensionIdentifier != identifier
@@ -1357,6 +1558,28 @@ final class BrowserWebExtensionsManager: NSObject {
         }
         actionFailures = actionFailures.filter {
             $0.key.extensionIdentifier != identifier
+        }
+    }
+
+    private func closePresentedPopups(forExtensionIdentifier identifier: String) async {
+        let matchingPopups = presentedPopups.values.filter {
+            $0.extensionIdentifier == identifier
+        }
+        guard !matchingPopups.isEmpty else { return }
+        for popup in matchingPopups {
+            popup.requestLifecycleClose()
+        }
+        guard presentedPopups.values.contains(where: {
+            $0.extensionIdentifier == identifier
+        }) else { return }
+        await withCheckedContinuation { continuation in
+            if presentedPopups.values.contains(where: {
+                $0.extensionIdentifier == identifier
+            }) {
+                popupQuiescenceWaiters[identifier, default: []].append(continuation)
+            } else {
+                continuation.resume()
+            }
         }
     }
 
@@ -1403,7 +1626,33 @@ final class BrowserWebExtensionsManager: NSObject {
         windowAdapter.lastReportedVisiblePanelIDs = windowAdapter.compactTabs().compactMap { $0.panel?.id }
     }
 
-    func synchronizeTabOrder(ownerID: UUID) {
+    nonisolated static func movedPanelIDForSingleMove(
+        previous: [UUID],
+        current: [UUID]
+    ) -> UUID? {
+        guard previous.count == current.count,
+              previous != current,
+              Set(previous) == Set(current) else {
+            return nil
+        }
+        let currentIndices = Dictionary(
+            uniqueKeysWithValues: current.enumerated().map { ($0.element, $0.offset) }
+        )
+        let candidates = previous.enumerated().compactMap { oldIndex, panelID -> (UUID, Int)? in
+            guard let newIndex = currentIndices[panelID], oldIndex != newIndex else { return nil }
+            var simulated = previous
+            simulated.remove(at: oldIndex)
+            simulated.insert(panelID, at: newIndex)
+            guard simulated == current else { return nil }
+            return (panelID, abs(newIndex - oldIndex))
+        }
+        return candidates.sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            return lhs.0.uuidString < rhs.0.uuidString
+        }.first?.0
+    }
+
+    func synchronizeTabOrder(ownerID: UUID, movedPanelID: UUID? = nil) {
         guard let windowAdapter = windowAdapters[ownerID] else { return }
         let previous = windowAdapter.lastReportedVisiblePanelIDs
         let currentAdapters = windowAdapter.compactTabs()
@@ -1418,12 +1667,10 @@ final class BrowserWebExtensionsManager: NSObject {
         let previousIndices = Dictionary(
             uniqueKeysWithValues: previous.enumerated().map { ($0.element, $0.offset) }
         )
-        let currentIndices = Dictionary(
-            uniqueKeysWithValues: current.enumerated().map { ($0.element, $0.offset) }
-        )
-        if let panelID = current.first(where: {
-            previousIndices[$0] != currentIndices[$0]
-        }),
+        let resolvedMovedPanelID = movedPanelID.flatMap { panelID in
+            previousIndices[panelID] != nil && current.contains(panelID) ? panelID : nil
+        } ?? Self.movedPanelIDForSingleMove(previous: previous, current: current)
+        if let panelID = resolvedMovedPanelID,
            let oldIndex = previousIndices[panelID],
            let adapter = tabAdapters[panelID] {
             controller.didMoveTab(adapter, from: oldIndex, in: windowAdapter)
@@ -1665,6 +1912,14 @@ final class BrowserWebExtensionsManager: NSObject {
         managedRecord: BrowserWebExtensionManagedRecord?
     ) throws -> WKWebExtensionContext {
         try requireActive()
+        guard webExtension.errors.isEmpty else {
+            throw BrowserWebExtensionApprovalValidationError(
+                message: String(
+                    localized: "browser.extensions.load.failed",
+                    defaultValue: "The extension could not be loaded."
+                )
+            )
+        }
         let context = WKWebExtensionContext(for: webExtension)
         // Stable identifier derived from the managed entry or app-extension
         // bundle identifier so storage survives extension and app updates.
@@ -2339,14 +2594,27 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
         _ controller: WKWebExtensionController,
         openWindowsFor extensionContext: WKWebExtensionContext
     ) -> [any WKWebExtensionWindow] {
-        orderedWindowAdapters().map { $0 as any WKWebExtensionWindow }
+        let popupWindows = popupWindowAdapters.values.sorted { lhs, rhs in
+            let lhsKey = lhs.popupController?.webExtensionHostWindow.isKeyWindow == true
+            let rhsKey = rhs.popupController?.webExtensionHostWindow.isKeyWindow == true
+            if lhsKey != rhsKey { return lhsKey }
+            return lhs.ownerID.uuidString < rhs.ownerID.uuidString
+        }
+        return popupWindows.map { $0 as any WKWebExtensionWindow }
+            + orderedWindowAdapters().map { $0 as any WKWebExtensionWindow }
     }
 
     func webExtensionController(
         _ controller: WKWebExtensionController,
         focusedWindowFor extensionContext: WKWebExtensionContext
     ) -> (any WKWebExtensionWindow)? {
-        focusedWindowAdapter()
+        guard NSApp.isActive else { return nil }
+        if let popupWindow = popupWindowAdapters.values.first(where: {
+            $0.popupController?.webExtensionHostWindow.isKeyWindow == true
+        }) {
+            return popupWindow
+        }
+        return focusedWindowAdapter()
     }
 
     func webExtensionController(
@@ -2355,6 +2623,11 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
         for extensionContext: WKWebExtensionContext,
         completionHandler: @escaping ((any WKWebExtensionTab)?, (any Error)?) -> Void
     ) {
+        if let popupWindowAdapter = configuration.window as? BrowserWebExtensionPopupWindowAdapter,
+           let popupTabAdapter = popupWindowAdapter.tabAdapter {
+            popupTabAdapter.duplicate(using: configuration, for: extensionContext, completionHandler: completionHandler)
+            return
+        }
         let windowAdapter = (configuration.window as? BrowserWebExtensionWindowAdapter)
             ?? focusedWindowAdapter()
             ?? orderedWindowAdapters().first
@@ -2441,12 +2714,22 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
         guard let popover = action.popupPopover else {
             throw BrowserWebExtensionActionError.missingPopupAnchor
         }
+        let popoverID = ObjectIdentifier(popover)
+        if let presented = presentedPopups[popoverID] {
+            presented.invocationKey = key
+            if let webView = action.popupWebView {
+                popupWebViews[extensionContext.uniqueIdentifier] = WeakPopupWebView(webView)
+            }
+            return
+        }
+        var retainedAnchorView: NSView?
+        var placementLock: BrowserWebExtensionPopupPlacementLock?
         if !popover.isShown {
             guard let anchor = popupAnchor(for: action, extensionContext: extensionContext) else {
                 throw BrowserWebExtensionActionError.missingPopupAnchor
             }
+            retainedAnchorView = anchor.view
             popover.behavior = .transient
-            popover.delegate = self
             popover.animates = false
             guard let placementPlan = BrowserWebExtensionPopupPlacementLock.plan(
                 popover: popover,
@@ -2463,8 +2746,7 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
                 of: anchor.view,
                 preferredEdge: placementPlan.preferredEdge
             )
-            let popoverID = ObjectIdentifier(popover)
-            guard let placementLock = BrowserWebExtensionPopupPlacementLock(
+            guard let createdPlacementLock = BrowserWebExtensionPopupPlacementLock(
                 popover: popover,
                 anchorView: anchor.view,
                 anchorRect: anchor.rect,
@@ -2473,15 +2755,30 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
                 popover.performClose(nil)
                 throw BrowserWebExtensionActionError.missingPopupAnchor
             }
-            popupPlacementLocks.removeValue(forKey: popoverID)?.stop()
-            popupPlacementLocks[popoverID] = placementLock
+            placementLock = createdPlacementLock
+        } else {
+            retainedAnchorView = key.flatMap { lastActionInvocations[$0]?.anchorView }
         }
-        if let key {
-            popupKeysByPopover[ObjectIdentifier(popover)] = key
+        let popupWebView = action.popupWebView
+        if let popupWebView {
+            popupWebViews[extensionContext.uniqueIdentifier] = WeakPopupWebView(popupWebView)
         }
-        if let webView = action.popupWebView {
-            popupWebViews[extensionContext.uniqueIdentifier] = WeakPopupWebView(webView)
-        }
+        let tabAdapter = action.associatedTab as? BrowserWebExtensionTabAdapter
+        let presented = PresentedActionPopup(
+            popover: popover,
+            extensionIdentifier: extensionContext.uniqueIdentifier,
+            panelID: key?.panelID ?? tabAdapter?.panel?.id,
+            invocationKey: key,
+            anchorView: retainedAnchorView,
+            action: action,
+            context: extensionContext,
+            controller: controller,
+            tabAdapter: tabAdapter,
+            popupWebView: popupWebView,
+            placementLock: placementLock,
+            owner: self
+        )
+        presentedPopups[popoverID] = presented
     }
 
     func webExtensionController(
@@ -2801,6 +3098,48 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
         return orderedWindowAdapters().first { $0.focusPriority() > 0 }
     }
 
+    private func presentedPopupDidClose(_ popup: PresentedActionPopup, event: NSEvent?) {
+        let popoverID = ObjectIdentifier(popup.popover)
+        guard presentedPopups[popoverID] === popup,
+              !popup.isLifecycleClose,
+              let key = popup.invocationKey else {
+            return
+        }
+        cancelPopupHandoff(for: key)
+        guard popupClosuresRequestedByActionButton.remove(key) == nil,
+              let event,
+              event.type == .leftMouseDown || event.type == .rightMouseDown,
+              let anchor = popup.anchorView,
+              event.window === anchor.window,
+              anchor.bounds.contains(anchor.convert(event.locationInWindow, from: nil)) else {
+            return
+        }
+        dismissedPopupKeys.insert(key)
+    }
+
+    private func presentedPopupDidQuiesce(_ popup: PresentedActionPopup) {
+        let popoverID = ObjectIdentifier(popup.popover)
+        guard presentedPopups[popoverID] === popup else { return }
+        presentedPopups.removeValue(forKey: popoverID)
+        if !presentedPopups.values.contains(where: {
+            $0.extensionIdentifier == popup.extensionIdentifier
+        }) {
+            popupWebViews.removeValue(forKey: popup.extensionIdentifier)
+            let waiters = popupQuiescenceWaiters.removeValue(
+                forKey: popup.extensionIdentifier
+            ) ?? []
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+        if let panelID = popup.panelID {
+            finalizePanelUnregistrationIfPossible(panelID)
+        }
+        if isShutDown {
+            finalizeShutdown()
+        }
+    }
+
 #if DEBUG
     struct DebugTransientStateCounts: Equatable {
         let pendingInvocations: Int
@@ -2845,7 +3184,7 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
         dismissedPopupKeys.insert(invocationKey)
         popupClosuresRequestedByActionButton.insert(invocationKey)
         let popover = NSPopover()
-        popupKeysByPopover[ObjectIdentifier(popover)] = invocationKey
+        debugSyntheticPopupKeys[ObjectIdentifier(popover)] = invocationKey
         let webView = WKWebView()
         popupWebViews[extensionIdentifier] = WeakPopupWebView(webView)
         pendingActionUpdates[updateKey] = PendingActionUpdate(action: nil, context: context)
@@ -2893,7 +3232,9 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
             expiredPopups: expiredPopupHandoffs.filter(matchesInvocation).count,
             dismissedPopups: dismissedPopupKeys.filter(matchesInvocation).count,
             closureRequests: popupClosuresRequestedByActionButton.filter(matchesInvocation).count,
-            popoverKeys: popupKeysByPopover.values.filter(matchesInvocation).count,
+            popoverKeys: presentedPopups.values.filter {
+                $0.invocationKey.map(matchesInvocation) == true
+            }.count + debugSyntheticPopupKeys.values.filter(matchesInvocation).count,
             popupWebViews: popupWebViews[extensionIdentifier]?.webView == nil ? 0 : 1,
             pendingUpdates: pendingActionUpdates.keys.filter(matchesUpdate).count,
             iconCacheEntries: presentationIconCache.keys.filter(matchesUpdate).count,
@@ -2905,29 +3246,6 @@ extension BrowserWebExtensionsManager: WKWebExtensionControllerDelegate {
         orderedWindowAdapters().first { $0.focusPriority() > 0 }?.ownerID
     }
 #endif
-}
-
-@available(macOS 15.4, *)
-extension BrowserWebExtensionsManager: NSPopoverDelegate {
-    func popoverDidClose(_ notification: Notification) {
-        guard let popover = notification.object as? NSPopover else {
-            return
-        }
-        let popoverID = ObjectIdentifier(popover)
-        popupPlacementLocks.removeValue(forKey: popoverID)?.stop()
-        guard let key = popupKeysByPopover.removeValue(forKey: popoverID) else { return }
-        let anchor = lastActionInvocations[key]?.anchorView
-        cancelPopupHandoff(for: key)
-        guard popupClosuresRequestedByActionButton.remove(key) == nil else { return }
-        guard let event = NSApp.currentEvent,
-              event.type == .leftMouseDown || event.type == .rightMouseDown,
-              let anchor,
-              event.window === anchor.window,
-              anchor.bounds.contains(anchor.convert(event.locationInWindow, from: nil)) else {
-            return
-        }
-        dismissedPopupKeys.insert(key)
-    }
 }
 
 /// Keeps a WebExtension action popover on the browser side selected for the

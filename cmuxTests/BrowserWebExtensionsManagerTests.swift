@@ -1550,6 +1550,11 @@ struct BrowserWebExtensionsManagerTests {
         for actionKey in ["action", "browser_action", "page_action"] {
             var manifest = Self.minimalManifest
             manifest["name"] = actionKey
+            if actionKey != "action" {
+                manifest["manifest_version"] = 2
+                manifest["permissions"] = ["storage", "*://example.com/*"]
+                manifest.removeValue(forKey: "host_permissions")
+            }
             manifest[actionKey] = [
                 "default_title": actionKey,
                 "default_popup": "popup.html",
@@ -1597,6 +1602,49 @@ struct BrowserWebExtensionsManagerTests {
         #expect(manager.loadedContexts.allSatisfy { context in
             context.action(for: tab)?.presentsPopup == true
         })
+    }
+
+    @available(macOS 15.4, *)
+    @Test func tabOrderSingleMoveResolverIdentifiesFrontAndBackMoves() {
+        let a = UUID()
+        let b = UUID()
+        let c = UUID()
+
+        #expect(BrowserWebExtensionsManager.movedPanelIDForSingleMove(
+            previous: [a, b, c],
+            current: [b, c, a]
+        ) == a)
+        #expect(BrowserWebExtensionsManager.movedPanelIDForSingleMove(
+            previous: [a, b, c],
+            current: [c, a, b]
+        ) == c)
+        #expect(BrowserWebExtensionsManager.movedPanelIDForSingleMove(
+            previous: [a, b, c],
+            current: [a, b, c]
+        ) == nil)
+    }
+
+    @Test func flatExtensionTabIndexResolvesToNeighborInsertionPlan() {
+        let a = UUID()
+        let b = UUID()
+        let c = UUID()
+
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 0,
+            orderedPanelIDs: [a, b, c]
+        ) == .before(a))
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 2,
+            orderedPanelIDs: [a, b, c]
+        ) == .before(c))
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 3,
+            orderedPanelIDs: [a, b, c]
+        ) == .after(c))
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 0,
+            orderedPanelIDs: []
+        ) == .fallbackEnd)
     }
 
     @available(macOS 15.4, *)
@@ -2454,6 +2502,101 @@ struct BrowserWebExtensionsManagerTests {
         ))
         #expect(freshPopup.configuration.websiteDataStore === panel.webView.configuration.websiteDataStore)
         #expect(freshPopup.configuration.webExtensionController === alternateManager.controller)
+    }
+
+    @available(macOS 15.4, *)
+    @Test func standalonePopupIsRegisteredAsExtensionPopupWindowUntilClose() async throws {
+        let root = try Self.makeExtensionsRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try Self.writeExtension(
+            named: "standalone-popup-registration",
+            in: root,
+            manifest: Self.minimalManifest
+        )
+        try "// no-op".write(
+            to: source.appendingPathComponent("content.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let services = BrowserServices(extensionDirectory: root)
+        let tabManager = TabManager(autoWelcomeIfNeeded: false, browserServices: services)
+        let workspace = try #require(tabManager.selectedWorkspace)
+        let panel = BrowserPanel(
+            workspaceId: workspace.id,
+            browserServices: services
+        )
+        services.registerBrowserPanel(panel, workspace: workspace)
+        defer {
+            services.unregisterBrowserPanel(id: panel.id)
+            panel.close()
+        }
+        let manager = try #require(services.webExtensionsManager)
+        try await manager.approveInstalledCandidate(source)
+        await manager.loadExtensions()
+        let context = try #require(manager.loadedContexts.first)
+        let popup = BrowserPopupWindowController(
+            configuration: WKWebViewConfiguration(),
+            windowFeatures: WKWindowFeatures(),
+            browserContext: panel.popupBrowserContext,
+            openerPanel: panel
+        )
+
+        let popupWindow = try #require(manager
+            .webExtensionController(manager.controller, openWindowsFor: context)
+            .first(where: { window in
+                window.windowType(for: context) == .popup
+                    && (window.tabs?(for: context) ?? []).contains(where: {
+                        $0.webView?(for: context) === popup.webView
+                    })
+            }))
+        #expect(popupWindow.activeTab?(for: context)?.webView?(for: context) === popup.webView)
+
+        popup.closePopup()
+        for _ in 0..<4 { await Task.yield() }
+
+        #expect(!manager
+            .webExtensionController(manager.controller, openWindowsFor: context)
+            .contains(where: { $0.windowType(for: context) == .popup }))
+    }
+
+    @available(macOS 15.4, *)
+    @Test func standalonePopupRetainsItsCapturedProfileRuntimeAcrossOpenerSwitch() async throws {
+        let root = try Self.makeExtensionsRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let popupProfile = try #require(BrowserProfileStore.shared.createProfile(
+            named: "Popup runtime \(UUID().uuidString.prefix(6))"
+        ))
+        defer { _ = BrowserProfileStore.shared.deleteProfile(id: popupProfile.id) }
+        let services = BrowserServices(extensionDirectory: root)
+        let tabManager = TabManager(autoWelcomeIfNeeded: false, browserServices: services)
+        let workspace = try #require(tabManager.selectedWorkspace)
+        let panel = BrowserPanel(
+            workspaceId: workspace.id,
+            profileID: popupProfile.id,
+            browserServices: services
+        )
+        services.registerBrowserPanel(panel, workspace: workspace)
+        defer {
+            services.unregisterBrowserPanel(id: panel.id)
+            panel.close()
+        }
+        let popupManager = services.webExtensionsManager(for: popupProfile.id)
+        let popup = BrowserPopupWindowController(
+            configuration: WKWebViewConfiguration(),
+            windowFeatures: WKWindowFeatures(),
+            browserContext: panel.popupBrowserContext,
+            openerPanel: panel
+        )
+
+        #expect(panel.switchToProfile(BrowserProfileStore.shared.builtInDefaultProfileID))
+        #expect(services.hasRetainedWebExtensionsManagerForTesting(profileID: popupProfile.id))
+        #expect(!popupManager.isShutDown)
+
+        popup.closePopup()
+        for _ in 0..<4 { await Task.yield() }
+
+        #expect(!services.hasRetainedWebExtensionsManagerForTesting(profileID: popupProfile.id))
+        #expect(popupManager.isShutDown)
     }
 
     @available(macOS 15.4, *)
