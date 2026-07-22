@@ -1,9 +1,3 @@
-URL: https://raw.githubusercontent.com/z-peterson/cmux/autoresearch-build-baseline/.github/workflows/reload-build.yml
-Content-Type: text/plain
-Method: text
-
----
-
 name: reload-build
 
 # Dispatchable tagged dev-build for the cloud reload scripts' Blacksmith builder.
