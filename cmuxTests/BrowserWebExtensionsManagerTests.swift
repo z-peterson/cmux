@@ -1550,6 +1550,11 @@ struct BrowserWebExtensionsManagerTests {
         for actionKey in ["action", "browser_action", "page_action"] {
             var manifest = Self.minimalManifest
             manifest["name"] = actionKey
+            if actionKey != "action" {
+                manifest["manifest_version"] = 2
+                manifest["permissions"] = ["storage", "*://example.com/*"]
+                manifest.removeValue(forKey: "host_permissions")
+            }
             manifest[actionKey] = [
                 "default_title": actionKey,
                 "default_popup": "popup.html",
@@ -1597,6 +1602,49 @@ struct BrowserWebExtensionsManagerTests {
         #expect(manager.loadedContexts.allSatisfy { context in
             context.action(for: tab)?.presentsPopup == true
         })
+    }
+
+    @available(macOS 15.4, *)
+    @Test func tabOrderSingleMoveResolverIdentifiesFrontAndBackMoves() {
+        let a = UUID()
+        let b = UUID()
+        let c = UUID()
+
+        #expect(BrowserWebExtensionsManager.movedPanelIDForSingleMove(
+            previous: [a, b, c],
+            current: [b, c, a]
+        ) == a)
+        #expect(BrowserWebExtensionsManager.movedPanelIDForSingleMove(
+            previous: [a, b, c],
+            current: [c, a, b]
+        ) == c)
+        #expect(BrowserWebExtensionsManager.movedPanelIDForSingleMove(
+            previous: [a, b, c],
+            current: [a, b, c]
+        ) == nil)
+    }
+
+    @Test func flatExtensionTabIndexResolvesToNeighborInsertionPlan() {
+        let a = UUID()
+        let b = UUID()
+        let c = UUID()
+
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 0,
+            orderedPanelIDs: [a, b, c]
+        ) == .before(a))
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 2,
+            orderedPanelIDs: [a, b, c]
+        ) == .before(c))
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 3,
+            orderedPanelIDs: [a, b, c]
+        ) == .after(c))
+        #expect(BrowserWebExtensionTabInsertionPlan.resolve(
+            index: 0,
+            orderedPanelIDs: []
+        ) == .fallbackEnd)
     }
 
     @available(macOS 15.4, *)
