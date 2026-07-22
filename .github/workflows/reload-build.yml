@@ -108,6 +108,21 @@ jobs:
           mkdir -p artifact
           ( cd "$(dirname "$app_path")" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$app_path")" "$GITHUB_WORKSPACE/artifact/app.zip" )
 
+      - name: Run focused scrollback persistence tests
+        if: ${{ inputs.platform == 'macos' }}
+        run: |
+          set -euo pipefail
+          scripts/ci/run-in-console-session.sh \
+            scripts/ci/run-app-host-xcodebuild.sh \
+            -project cmux.xcodeproj -scheme cmux-unit -configuration Debug \
+            -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData/cmux-${{ inputs.tag }}" \
+            -destination "platform=macOS" \
+            CMUX_SKIP_ZIG_BUILD=1 \
+            -only-testing:cmuxTests/SessionPersistenceTests/testTruncatedScrollbackPreservesValuesAtOrBelowCharacterLimit \
+            -only-testing:cmuxTests/SessionPersistenceTests/testTruncatedScrollbackReturnsExactCharacterSuffixForOversizedValues \
+            -only-testing:cmuxTests/SessionPersistenceTests/testTruncatedScrollbackAvoidsLeadingPartialANSICSISequence \
+            test
+
       # iOS links the CmuxIrohFFI xcframework (gitignored, built from the Rust
       # crate under Native/cmux-iroh). The macOS path builds it via
       # reload.sh -> ensure-cmux-iroh.sh; the iOS archive below runs xcodebuild
