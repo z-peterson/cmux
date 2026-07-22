@@ -1657,7 +1657,7 @@ private struct BrowserExtensionIcon: View {
 
     var body: some View {
         Group {
-            if let data, let image = NSImage(data: data) {
+            if let data, let image = BrowserExtensionDecodedImageCache.image(for: data) {
                 Image(nsImage: image)
                     .resizable()
                     .renderingMode(.original)
@@ -1673,4 +1673,37 @@ private struct BrowserExtensionIcon: View {
         .clipped()
         .accessibilityHidden(true)
     }
+}
+
+@MainActor
+enum BrowserExtensionDecodedImageCache {
+    private static let cache: NSCache<NSData, NSImage> = {
+        let cache = NSCache<NSData, NSImage>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+#if DEBUG
+    private(set) static var decodeCountForTesting = 0
+#endif
+
+    static func image(for data: Data) -> NSImage? {
+        let key = data as NSData
+        if let image = cache.object(forKey: key) {
+            return image
+        }
+        guard let image = NSImage(data: data) else { return nil }
+#if DEBUG
+        decodeCountForTesting += 1
+#endif
+        cache.setObject(image, forKey: key, cost: data.count)
+        return image
+    }
+
+#if DEBUG
+    static func removeAllForTesting() {
+        cache.removeAllObjects()
+        decodeCountForTesting = 0
+    }
+#endif
 }

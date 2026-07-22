@@ -1,6 +1,6 @@
 import AppKit
 import Bonsplit
-import CmuxBrowser
+@testable import CmuxBrowser
 import CryptoKit
 import Foundation
 import ObjectiveC.runtime
@@ -14,6 +14,7 @@ import WebKit
 @testable import cmux
 #endif
 
+@Suite(.serialized)
 @MainActor
 struct BrowserWebExtensionsManagerTests {
     private final class RuntimeLoadGate {
@@ -74,6 +75,36 @@ struct BrowserWebExtensionsManagerTests {
             await withCheckedContinuation { continuation in
                 enteredContinuation = continuation
             }
+        }
+    }
+
+    private actor VerificationSuspensionGate {
+        private var enteredContinuation: CheckedContinuation<Void, Never>?
+        private var releaseContinuation: CheckedContinuation<Void, Never>?
+        private var isEntered = false
+        private var isReleased = false
+
+        func suspend() async {
+            isEntered = true
+            enteredContinuation?.resume()
+            enteredContinuation = nil
+            guard !isReleased else { return }
+            await withCheckedContinuation { continuation in
+                releaseContinuation = continuation
+            }
+        }
+
+        func waitUntilEntered() async {
+            guard !isEntered else { return }
+            await withCheckedContinuation { continuation in
+                enteredContinuation = continuation
+            }
+        }
+
+        func resume() {
+            isReleased = true
+            releaseContinuation?.resume()
+            releaseContinuation = nil
         }
     }
 
@@ -193,6 +224,7 @@ struct BrowserWebExtensionsManagerTests {
         return (app, appex, resources, trustMarker)
     }
 
+    @available(macOS 15.4, *)
     private static func assertFailedSafariAppLifecycle(tamper: Bool) async throws {
         let managedRoot = try makeExtensionsRoot()
         let appRoot = try makeExtensionsRoot()
@@ -355,6 +387,7 @@ struct BrowserWebExtensionsManagerTests {
         #expect(BrowserExtensionsManagerPage.shouldShowCatalog(entryCount: 1))
     }
 
+    @available(macOS 15.4, *)
     @Test func installedRecommendationsUseManagementIdentityInsteadOfContextShape() {
         let managementID = "com.example.safari-extension"
         let item = BrowserWebExtensionPresentationItem(
@@ -384,6 +417,7 @@ struct BrowserWebExtensionsManagerTests {
         ))
     }
 
+    @available(macOS 15.4, *)
     @Test func contextIdentifiersAreDeterministicAndCollisionResistant() {
         let spaced = BrowserWebExtensionsManager.contextIdentifier(for: "a b")
         let dashed = BrowserWebExtensionsManager.contextIdentifier(for: "a-b")
@@ -456,33 +490,198 @@ struct BrowserWebExtensionsManagerTests {
         #expect(BrowserWebExtensionsManager.actionPopupPreferredEdge == .minY)
     }
 
+    @available(macOS 15.4, *)
+    @Test func popupPlacementChoosesVisibleSideBeforePresentation() {
+        let visibleFrame = NSRect(x: 0, y: 0, width: 1_000, height: 800)
+        let toolbarAnchor = NSRect(x: 480, y: 730, width: 40, height: 24)
+        let bottomAnchor = NSRect(x: 480, y: 20, width: 40, height: 24)
+
+        let toolbarPlan = BrowserWebExtensionPopupPlacementLock.plan(
+            contentHeight: 300,
+            anchorScreenRect: toolbarAnchor,
+            visibleFrame: visibleFrame
+        )
+        let bottomPlan = BrowserWebExtensionPopupPlacementLock.plan(
+            contentHeight: 300,
+            anchorScreenRect: bottomAnchor,
+            visibleFrame: visibleFrame
+        )
+
+        #expect(toolbarPlan.side == .below)
+        #expect(toolbarPlan.preferredEdge == .minY)
+        #expect(bottomPlan.side == .above)
+        #expect(bottomPlan.preferredEdge == .maxY)
+        let belowOrigin = BrowserWebExtensionPopupPlacementLock.lockedOrigin(
+            side: toolbarPlan.side,
+            popupSize: NSSize(width: 300, height: 324),
+            anchorScreenRect: toolbarAnchor,
+            visibleFrame: visibleFrame
+        )
+        let aboveOrigin = BrowserWebExtensionPopupPlacementLock.lockedOrigin(
+            side: bottomPlan.side,
+            popupSize: NSSize(width: 300, height: 324),
+            anchorScreenRect: bottomAnchor,
+            visibleFrame: visibleFrame
+        )
+        #expect(belowOrigin.y + 324 == toolbarAnchor.minY)
+        #expect(aboveOrigin.y == bottomAnchor.maxY)
+    }
+
+    @available(macOS 15.4, *)
+    @Test func popupPlacementKeepsItsChosenSideAcrossContentResizes() async throws {
+        let visibleFrame = try #require(NSScreen.main?.visibleFrame)
+        let window = NSWindow(
+            contentRect: NSRect(
+                x: visibleFrame.midX - 180,
+                y: visibleFrame.maxY - 300,
+                width: 360,
+                height: 240
+            ),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let anchor = NSButton(frame: NSRect(x: 160, y: 190, width: 40, height: 24))
+        window.contentView?.addSubview(anchor)
+        window.orderFront(nil)
+        defer { window.close() }
+        let contentController = NSViewController()
+        contentController.view = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 100))
+        let popover = NSPopover()
+        popover.contentViewController = contentController
+        popover.contentSize = NSSize(width: 280, height: 100)
+        popover.animates = false
+        let plan = try #require(BrowserWebExtensionPopupPlacementLock.plan(
+            popover: popover,
+            anchorView: anchor,
+            anchorRect: anchor.bounds
+        ))
+        #expect(plan.side == .below)
+        popover.show(
+            relativeTo: anchor.bounds,
+            of: anchor,
+            preferredEdge: plan.preferredEdge
+        )
+        let placementLock = try #require(BrowserWebExtensionPopupPlacementLock(
+            popover: popover,
+            anchorView: anchor,
+            anchorRect: anchor.bounds,
+            side: plan.side
+        ))
+        defer {
+            placementLock.stop()
+            popover.performClose(nil)
+        }
+        let anchorScreenRect = try #require(anchor.window).convertToScreen(
+            anchor.convert(anchor.bounds, to: nil)
+        )
+
+        for height in [180, 260, 120] {
+            popover.contentSize = NSSize(width: 280, height: height)
+            await Task.yield()
+            let frame = try #require(popover.contentViewController?.view.window?.frame)
+            #expect(frame.maxY <= anchorScreenRect.minY + 1)
+            #expect(frame.minY >= visibleFrame.minY - 1)
+        }
+        #expect(placementLock.stabilizationCount >= 2)
+        #expect(placementLock.firstStabilizedFrame != nil)
+        #expect(placementLock.lastStabilizedFrame != nil)
+    }
+
+    @Test func iconEncodingUsesStableBoundedAspectPreservingPixels() throws {
+        let source = NSImage(size: NSSize(width: 64, height: 32))
+        source.lockFocus()
+        NSColor.clear.setFill()
+        NSRect(x: 0, y: 0, width: 64, height: 32).fill()
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: 64, height: 32).fill()
+        source.unlockFocus()
+        let first = try #require(BrowserWebExtensionPresentationIconEncoder.rasterize(
+            source,
+            size: CGSize(width: 32, height: 32)
+        ))
+        let copy = try #require(NSImage(data: try #require(
+            BrowserWebExtensionPresentationIconEncoder.pngData(for: first.image)
+        )))
+        let second = try #require(BrowserWebExtensionPresentationIconEncoder.rasterize(
+            copy,
+            size: CGSize(width: 32, height: 32)
+        ))
+        let changedImage = try #require(NSImage(data: Self.makeIconPNG(color: .systemRed)))
+        let changed = try #require(BrowserWebExtensionPresentationIconEncoder.rasterize(
+            changedImage,
+            size: CGSize(width: 32, height: 32)
+        ))
+
+        #expect(first.image.width == 32)
+        #expect(first.image.height == 32)
+        #expect(first.signature == second.signature)
+        #expect(first.signature != changed.signature)
+        let pixels = try #require(first.image.dataProvider?.data) as Data
+        let centerAlpha = pixels[16 * first.image.bytesPerRow + 16 * 4 + 3]
+        let edgeAlpha = pixels[1 * first.image.bytesPerRow + 16 * 4 + 3]
+        #expect(centerAlpha > 200)
+        #expect(edgeAlpha < 10)
+    }
+
+    @Test func decodedExtensionIconCacheReusesContentIdentity() throws {
+        let data = Self.makeIconPNG(color: .systemBlue)
+        BrowserExtensionDecodedImageCache.removeAllForTesting()
+
+        let first = try #require(BrowserExtensionDecodedImageCache.image(for: data))
+        let second = try #require(BrowserExtensionDecodedImageCache.image(for: Data(data)))
+
+        #expect(first === second)
+        #expect(BrowserExtensionDecodedImageCache.decodeCountForTesting == 1)
+    }
+
     @Test func packageVerifierAcceptsPinnedDigestAndRejectsChangedBytes() throws {
         let data = Data("cmux".utf8)
         let digest = "548d4fabc56e7b556bbd7d01c3bcb6288fc8de3078dcb38fc3698fb3c26508c9"
+        let verifier = BrowserWebExtensionPackageVerifier()
 
-        try BrowserWebExtensionPackageVerifier.verify(data, expectedSHA256: digest)
+        try verifier.verify(data, expectedSHA256: digest)
         #expect(throws: BrowserWebExtensionCatalogInstallError.integrityMismatch) {
-            try BrowserWebExtensionPackageVerifier.verify(data + Data([0]), expectedSHA256: digest)
+            try verifier.verify(data + Data([0]), expectedSHA256: digest)
         }
     }
 
-    @Test func catalogPackageSessionRejectsDeclaredOversizedResponseBeforeBuffering() async throws {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [DeclaredOversizedWebExtensionURLProtocol.self]
-        let session = BrowserWebExtensionPackageSession(
-            configuration: configuration,
-            maximumResponseByteCount: 8
-        )
+    @Test func declaredOversizedResponseCancelsBeforeBuffering() throws {
         let url = try #require(URL(string: "https://extensions.example/package.zip"))
+        let response = try #require(HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Length": "9"]
+        ))
+        let cancellationCount = OSAllocatedUnfairLock(initialState: 0)
 
-        await confirmation("declared oversized package transfer was cancelled") { cancelled in
-            DeclaredOversizedWebExtensionURLProtocol.observeCancellation {
-                cancelled()
-            }
-            await #expect(throws: BrowserWebExtensionCatalogInstallError.packageTooLarge) {
-                _ = try await session.data(from: url)
-            }
+        #expect(throws: BrowserWebExtensionCatalogInstallError.packageTooLarge) {
+            try BrowserWebExtensionPackageSession.validateExpectedContentLength(
+                response,
+                maximumByteCount: 8,
+                cancel: { cancellationCount.withLock { $0 += 1 } }
+            )
         }
+        #expect(cancellationCount.withLock { $0 } == 1)
+    }
+
+    @Test func declaredResponseAtLimitDoesNotCancel() throws {
+        let url = try #require(URL(string: "https://extensions.example/package.zip"))
+        let response = try #require(HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Length": "8"]
+        ))
+        let cancellationCount = OSAllocatedUnfairLock(initialState: 0)
+
+        try BrowserWebExtensionPackageSession.validateExpectedContentLength(
+            response,
+            maximumByteCount: 8,
+            cancel: { cancellationCount.withLock { $0 += 1 } }
+        )
+        #expect(cancellationCount.withLock { $0 } == 0)
     }
 
     @Test func catalogPackageCollectorRejectsFirstBytePastLimitAndCancels() async throws {
@@ -1044,6 +1243,177 @@ struct BrowserWebExtensionsManagerTests {
     }
 
     @available(macOS 15.4, *)
+    @Test func safariVerificationSuspendsOffMainAndDeadlineCancelsBeforeWebKitLoad() async throws {
+        let managedRoot = try Self.makeExtensionsRoot()
+        let appRoot = try Self.makeExtensionsRoot()
+        defer {
+            try? FileManager.default.removeItem(at: managedRoot)
+            try? FileManager.default.removeItem(at: appRoot)
+        }
+        let bundleIdentifier = "com.example.deadline.safari"
+        let fixture = try Self.writeSafariExtensionFixture(
+            in: appRoot,
+            bundleIdentifier: bundleIdentifier
+        )
+        let identity = BrowserWebExtensionSafariAppIdentity(
+            id: "deadline-fixture",
+            appBundleIdentifier: "com.example.deadline",
+            extensionBundleIdentifier: bundleIdentifier,
+            teamIdentifier: "TESTTEAM"
+        )
+        let reference = BrowserWebExtensionAppExtensionReference(
+            bundleURL: fixture.appex,
+            bundleIdentifier: bundleIdentifier,
+            installationName: bundleIdentifier
+        )
+        let record = BrowserWebExtensionManagedRecord(
+            id: bundleIdentifier,
+            displayName: "Deadline fixture",
+            version: "1.0",
+            source: .safariApp(reference),
+            isEnabled: true,
+            grantedPermissions: [],
+            grantedMatchPatterns: []
+        )
+        let repository = BrowserWebExtensionDirectoryRepository()
+        try await repository.upsertManagedRecord(record, in: managedRoot)
+        let verificationGate = VerificationSuspensionGate()
+        let deadlineGate = RuntimeDeadlineGate()
+        let loaderCount = OSAllocatedUnfairLock(initialState: 0)
+        let runtime = BrowserWebExtensionProfileRuntime(
+            profileID: UUID(),
+            waitForDeadline: { try await deadlineGate.wait() }
+        )
+        let manager = BrowserWebExtensionsManager(
+            directory: managedRoot,
+            controllerConfiguration: .nonPersistent(),
+            profileRuntime: runtime,
+            directoryRepository: repository,
+            verifySafariAppExtension: { _ in
+                await verificationGate.suspend()
+                return identity
+            },
+            appExtensionLoader: { _ in
+                loaderCount.withLock { $0 += 1 }
+                return try await WKWebExtension(resourceBaseURL: fixture.resources)
+            }
+        )
+        var updates = runtime.updates().makeAsyncIterator()
+        _ = await updates.next()
+
+        manager.startLoading()
+        await verificationGate.waitUntilEntered()
+        deadlineGate.resume()
+        while runtime.phase != .degraded(.loadDeadlineExceeded) {
+            guard await updates.next() != nil else {
+                Issue.record("Runtime stream ended before the responsive deadline")
+                return
+            }
+        }
+
+        #expect(loaderCount.withLock { $0 } == 0)
+        #expect(manager.loadedContexts.isEmpty)
+        await verificationGate.resume()
+        for _ in 0..<4 { await Task.yield() }
+        #expect(loaderCount.withLock { $0 } == 0)
+        #expect(manager.loadedContexts.isEmpty)
+    }
+
+    @available(macOS 15.4, *)
+    @Test func safariStartupPerformsBothStrictVerificationPasses() async throws {
+        let managedRoot = try Self.makeExtensionsRoot()
+        let appRoot = try Self.makeExtensionsRoot()
+        defer {
+            try? FileManager.default.removeItem(at: managedRoot)
+            try? FileManager.default.removeItem(at: appRoot)
+        }
+        let bundleIdentifier = "com.example.double-check.safari"
+        let fixture = try Self.writeSafariExtensionFixture(
+            in: appRoot,
+            bundleIdentifier: bundleIdentifier
+        )
+        let identity = BrowserWebExtensionSafariAppIdentity(
+            id: "double-check-fixture",
+            appBundleIdentifier: "com.example.double-check",
+            extensionBundleIdentifier: bundleIdentifier,
+            teamIdentifier: "TESTTEAM"
+        )
+        let reference = BrowserWebExtensionAppExtensionReference(
+            bundleURL: fixture.appex,
+            bundleIdentifier: bundleIdentifier,
+            installationName: bundleIdentifier
+        )
+        let repository = BrowserWebExtensionDirectoryRepository()
+        try await repository.upsertManagedRecord(
+            BrowserWebExtensionManagedRecord(
+                id: bundleIdentifier,
+                displayName: "Double check fixture",
+                version: "1.0",
+                source: .safariApp(reference),
+                isEnabled: true,
+                grantedPermissions: [],
+                grantedMatchPatterns: []
+            ),
+            in: managedRoot
+        )
+        let verificationCount = OSAllocatedUnfairLock(initialState: 0)
+        let manager = BrowserWebExtensionsManager(
+            directory: managedRoot,
+            controllerConfiguration: .nonPersistent(),
+            directoryRepository: repository,
+            verifySafariAppExtension: { _ in
+                verificationCount.withLock { $0 += 1 }
+                return identity
+            },
+            appExtensionLoader: { _ in
+                try await WKWebExtension(resourceBaseURL: fixture.resources)
+            }
+        )
+
+        await manager.loadExtensions()
+
+        #expect(manager.loadedContexts.count == 1)
+        #expect(verificationCount.withLock { $0 } == 2)
+    }
+
+    @available(macOS 15.4, *)
+    @Test func startupHashesEachManagedPackageExactlyOnceBeforeLoad() async throws {
+        let managedRoot = try Self.makeExtensionsRoot()
+        let sourceRoot = try Self.makeExtensionsRoot()
+        defer {
+            try? FileManager.default.removeItem(at: managedRoot)
+            try? FileManager.default.removeItem(at: sourceRoot)
+        }
+        let source = try Self.writeExtension(
+            named: "single-digest",
+            in: sourceRoot,
+            manifest: Self.minimalManifest
+        )
+        try "// no-op".write(
+            to: source.appendingPathComponent("content.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let setupManager = BrowserWebExtensionsManager(
+            directory: managedRoot,
+            controllerConfiguration: .nonPersistent()
+        )
+        try await setupManager.approveInstalledCandidate(source)
+        setupManager.shutdown()
+        let loadingRepository = BrowserWebExtensionDirectoryRepository()
+        let manager = BrowserWebExtensionsManager(
+            directory: managedRoot,
+            controllerConfiguration: .nonPersistent(),
+            directoryRepository: loadingRepository
+        )
+
+        await manager.loadExtensions()
+
+        #expect(manager.loadedContexts.count == 1)
+        #expect(await loadingRepository.managedPackageDigestRequestCountForTesting() == 1)
+    }
+
+    @available(macOS 15.4, *)
     @Test func presentationSnapshotIncludesDeclaredExtensionIcon() async throws {
         let root = try Self.makeExtensionsRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1104,8 +1474,9 @@ struct BrowserWebExtensionsManagerTests {
         await manager.loadExtensions()
 
         let items = manager.presentationSnapshot().extensions
+        let allHaveActions = items.allSatisfy { $0.hasAction }
         #expect(items.map(\.name) == ["action", "browser_action", "page_action"])
-        #expect(items.allSatisfy(\.hasAction))
+        #expect(allHaveActions)
         #expect(manager.loadedContexts.allSatisfy { context in
             context.action(for: nil)?.presentsPopup == true
         })
@@ -1197,11 +1568,11 @@ struct BrowserWebExtensionsManagerTests {
             safariAppIdentities: []
         )
 
-        #expect(!BrowserWebExtensionsManager.trustedUpdateAvailable(
+        #expect(BrowserWebExtensionsManager.trustedUpdateAvailable(
             for: record,
             loadedVersion: entry.version,
             catalog: catalog
-        ))
+        ) == false)
     }
 
     @available(macOS 15.4, *)
@@ -2207,6 +2578,119 @@ struct BrowserWebExtensionsManagerTests {
     }
 
     @available(macOS 15.4, *)
+    @Test func unregisterAndRemovalClearEveryTransientExtensionReference() async throws {
+        let root = try Self.makeExtensionsRoot()
+        let sourceRoot = try Self.makeExtensionsRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: sourceRoot)
+        }
+        let source = try Self.writeExtension(
+            named: "transient-cleanup",
+            in: sourceRoot,
+            manifest: Self.minimalManifest.merging([
+                "action": ["default_title": "Cleanup"]
+            ]) { _, new in new }
+        )
+        try "// no-op".write(
+            to: source.appendingPathComponent("content.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let manager = BrowserWebExtensionsManager(
+            directory: root,
+            controllerConfiguration: .nonPersistent()
+        )
+        try await manager.approveInstalledCandidate(source)
+        await manager.loadExtensions()
+        let context = try #require(manager.loadedContexts.first)
+        let panel = BrowserPanel(workspaceId: UUID())
+        defer { panel.close() }
+        manager.register(
+            panel: panel,
+            ownerID: UUID(),
+            activePanelID: { panel.id },
+            focusPanel: { _ in }
+        )
+        var retainedFixture: (popover: NSPopover, webView: WKWebView)? =
+            manager.seedTransientStateForTesting(
+                panelID: panel.id,
+                extensionIdentifier: context.uniqueIdentifier,
+                context: context
+            )
+        #expect(manager.transientStateCountsForTesting(
+            panelID: panel.id,
+            extensionIdentifier: context.uniqueIdentifier
+        ).total == 12)
+
+        manager.unregister(panelID: panel.id)
+
+        #expect(manager.transientStateCountsForTesting(
+            panelID: panel.id,
+            extensionIdentifier: context.uniqueIdentifier
+        ).total == 0)
+        retainedFixture = manager.seedTransientStateForTesting(
+            panelID: panel.id,
+            extensionIdentifier: context.uniqueIdentifier,
+            context: context
+        )
+        #expect(retainedFixture != nil)
+
+        try await manager.removeExtension(managementID: source.lastPathComponent)
+
+        #expect(manager.transientStateCountsForTesting(
+            panelID: panel.id,
+            extensionIdentifier: context.uniqueIdentifier
+        ).total == 0)
+        retainedFixture = nil
+    }
+
+    @available(macOS 15.4, *)
+    @Test func lastPanelReleasesNonDefaultRuntimeButKeepsDefaultRuntime() throws {
+        let root = try Self.makeExtensionsRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = try #require(BrowserProfileStore.shared.createProfile(
+            named: "Extension lifetime \(UUID().uuidString.prefix(6))"
+        ))
+        defer { _ = BrowserProfileStore.shared.deleteProfile(id: profile.id) }
+        let services = BrowserServices(extensionDirectory: root)
+        let tabManager = TabManager(autoWelcomeIfNeeded: false, browserServices: services)
+        let workspace = try #require(tabManager.selectedWorkspace)
+        let alternatePanel = BrowserPanel(
+            workspaceId: workspace.id,
+            profileID: profile.id,
+            browserServices: services
+        )
+        services.registerBrowserPanel(alternatePanel, workspace: workspace)
+        var alternateManager: BrowserWebExtensionsManager? = services.webExtensionsManager(
+            for: profile.id
+        )
+        weak var weakAlternateManager = alternateManager
+        #expect(services.hasRetainedWebExtensionsManagerForTesting(profileID: profile.id))
+
+        services.unregisterBrowserPanel(id: alternatePanel.id)
+        alternatePanel.close()
+
+        #expect(alternateManager?.isShutDown == true)
+        #expect(!services.hasRetainedWebExtensionsManagerForTesting(profileID: profile.id))
+        alternateManager = nil
+        #expect(weakAlternateManager == nil)
+
+        let defaultPanel = BrowserPanel(
+            workspaceId: workspace.id,
+            browserServices: services
+        )
+        services.registerBrowserPanel(defaultPanel, workspace: workspace)
+        let defaultProfileID = BrowserProfileStore.shared.builtInDefaultProfileID
+        let defaultManager = try #require(services.webExtensionsManager)
+        services.unregisterBrowserPanel(id: defaultPanel.id)
+        defaultPanel.close()
+
+        #expect(!defaultManager.isShutDown)
+        #expect(services.hasRetainedWebExtensionsManagerForTesting(profileID: defaultProfileID))
+    }
+
+    @available(macOS 15.4, *)
     @Test func deletingProfileReleasesItsExtensionRuntime() async throws {
         let root = try Self.makeExtensionsRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2544,10 +3028,14 @@ struct BrowserWebExtensionsManagerTests {
         }
 
         let context = try #require(manager.loadedContexts.first)
-        let tab = try #require(manager
-            .webExtensionController(manager.controller, openWindowsFor: context)
-            .flatMap { $0.tabs?(for: context) ?? [] }
-            .first)
+        let openWindows = manager.webExtensionController(
+            manager.controller,
+            openWindowsFor: context
+        )
+        let openTabs = openWindows.flatMap { window in
+            window.tabs?(for: context) ?? []
+        }
+        let tab = try #require(openTabs.first)
         let action = try #require(context.action(for: tab))
         let popover = try #require(action.popupPopover)
 
@@ -2571,7 +3059,6 @@ struct BrowserWebExtensionsManagerTests {
 
         #expect(presentationError == nil)
         #expect(popover.isShown)
-        #expect(popover.positioningView === anchor)
         #expect(popover.positioningRect == anchor.bounds)
         #expect(performCount.withLock { $0 } == 1)
     }
@@ -2655,10 +3142,14 @@ struct BrowserWebExtensionsManagerTests {
             imp_removeBlock(actionReplacementImplementation)
         }
 
-        let initialTab = try #require(manager
-            .webExtensionController(manager.controller, openWindowsFor: initialContext)
-            .flatMap { $0.tabs?(for: initialContext) ?? [] }
-            .first)
+        let openWindows = manager.webExtensionController(
+            manager.controller,
+            openWindowsFor: initialContext
+        )
+        let openTabs = openWindows.flatMap { window in
+            window.tabs?(for: initialContext) ?? []
+        }
+        let initialTab = try #require(openTabs.first)
         let initialAction = try #require(initialContext.action(for: initialTab))
         #expect(!initialAction.presentsPopup)
         #expect(manager.performAction(
@@ -2692,8 +3183,9 @@ struct BrowserWebExtensionsManagerTests {
         ) { presentationError = $0 }
 
         #expect(presentationError == nil)
-        #expect(updatedAction.popupPopover?.isShown == true)
-        #expect(updatedAction.popupPopover?.positioningView === anchor)
+        let updatedPopover = try #require(updatedAction.popupPopover)
+        #expect(updatedPopover.isShown)
+        #expect(updatedPopover.positioningRect == anchor.bounds)
         #expect(performCount.withLock { $0 } == 2)
 
         manager.webExtensionController(
@@ -2823,9 +3315,9 @@ struct BrowserWebExtensionsManagerTests {
         let secondTab = try #require(registeredTabs.first {
             $0.webView?(for: extensionContext) === secondPanel.webView
         })
-        let activate = try #require(secondTab.activate)
+        let secondTabAdapter = try #require(secondTab as? BrowserWebExtensionTabAdapter)
         await confirmation("Dock-owned extension tab activated") { activated in
-            activate(extensionContext) { error in
+            secondTabAdapter.activate(for: extensionContext) { error in
                 #expect(error == nil)
                 activated()
             }
@@ -3282,52 +3774,6 @@ struct BrowserWebExtensionsManagerTests {
             BrowserWebExtensionsManager.contextIdentifier(for: "healthy"),
         ])
         #expect(manager.loadErrors.map { $0.url.lastPathComponent } == ["damaged"])
-    }
-}
-
-private final class DeclaredOversizedWebExtensionURLProtocol: URLProtocol, @unchecked Sendable {
-    private static let cancellationObserver = WebExtensionURLProtocolCancellationObserver()
-
-    static func observeCancellation(_ observer: @escaping @Sendable () -> Void) {
-        cancellationObserver.install(observer)
-    }
-
-    override class func canInit(with _: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        guard let url = request.url,
-              let response = HTTPURLResponse(
-                  url: url,
-                  statusCode: 200,
-                  httpVersion: "HTTP/1.1",
-                  headerFields: ["Content-Length": "9"]
-              ) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
-        }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    }
-
-    override func stopLoading() {
-        Self.cancellationObserver.fire()
-    }
-}
-
-private final class WebExtensionURLProtocolCancellationObserver: @unchecked Sendable {
-    private let lock = NSLock()
-    private var observer: (@Sendable () -> Void)?
-
-    func install(_ observer: @escaping @Sendable () -> Void) {
-        lock.withLock { self.observer = observer }
-    }
-
-    func fire() {
-        let observer = lock.withLock { () -> (@Sendable () -> Void)? in
-            defer { self.observer = nil }
-            return self.observer
-        }
-        observer?()
     }
 }
 

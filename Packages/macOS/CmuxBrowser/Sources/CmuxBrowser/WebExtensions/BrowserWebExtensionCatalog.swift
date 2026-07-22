@@ -148,10 +148,11 @@ public final class BrowserWebExtensionPackageSession: @unchecked Sendable {
 
     public func data(from url: URL) async throws -> (Data, URLResponse) {
         let (bytes, response) = try await session.bytes(from: url)
-        if response.expectedContentLength > maximumResponseByteCount {
-            bytes.task.cancel()
-            throw BrowserWebExtensionCatalogInstallError.packageTooLarge
-        }
+        try Self.validateExpectedContentLength(
+            response,
+            maximumByteCount: maximumResponseByteCount,
+            cancel: { bytes.task.cancel() }
+        )
         let data = try await Self.collect(
             bytes,
             maximumByteCount: maximumResponseByteCount,
@@ -159,6 +160,18 @@ public final class BrowserWebExtensionPackageSession: @unchecked Sendable {
             cancel: { bytes.task.cancel() }
         )
         return (data, response)
+    }
+
+    static func validateExpectedContentLength(
+        _ response: URLResponse,
+        maximumByteCount: Int,
+        cancel: @Sendable () -> Void
+    ) throws {
+        precondition(maximumByteCount > 0)
+        guard response.expectedContentLength <= maximumByteCount else {
+            cancel()
+            throw BrowserWebExtensionCatalogInstallError.packageTooLarge
+        }
     }
 
     public static func collect<Bytes: AsyncSequence>(
