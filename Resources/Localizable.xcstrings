@@ -24843,7 +24843,7 @@
     },
     "browser.extensions.catalog.onePassword.detail": {
       "extractionState": "manual",
-      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Fill and save passwords with 1Password"}}, "ja": {"stringUnit": {"state": "translated", "value": "1Password でパスワードを入力・保存"}}}
+      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Browser-only package without the 1Password desktop app connection"}}, "ja": {"stringUnit": {"state": "translated", "value": "1Password デスクトップアプリに接続しないブラウザ専用パッケージ"}}}
     },
     "browser.extensions.catalog.onePassword.name": {
       "extractionState": "manual",
@@ -24968,10 +24968,6 @@
     "browser.extensions.localApp.bitwarden.detail": {
       "extractionState": "manual",
       "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Use the Safari extension from the Bitwarden app"}}, "ja": {"stringUnit": {"state": "translated", "value": "Bitwarden アプリの Safari 拡張機能を使用"}}}
-    },
-    "browser.extensions.localApp.onePassword.detail": {
-      "extractionState": "manual",
-      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Use the extension from the 1Password for Safari app"}}, "ja": {"stringUnit": {"state": "translated", "value": "1Password for Safari アプリの拡張機能を使用"}}}
     },
     "browser.extensions.localApp.ublockOriginLite.detail": {
       "extractionState": "manual",
@@ -25107,19 +25103,11 @@
     },
     "browser.extensions.externalApp.bitwarden.detail": {
       "extractionState": "manual",
-      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Install the signed Bitwarden app for native desktop integration"}}, "ja": {"stringUnit": {"state": "translated", "value": "ネイティブデスクトップ連携に対応した署名済み Bitwarden アプリをインストール"}}}
+      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Install the signed Bitwarden Safari extension"}}, "ja": {"stringUnit": {"state": "translated", "value": "署名済みの Bitwarden Safari 拡張機能をインストール"}}}
     },
     "browser.extensions.externalApp.bitwarden.name": {
       "extractionState": "manual",
       "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Bitwarden"}}, "ja": {"stringUnit": {"state": "translated", "value": "Bitwarden"}}}
-    },
-    "browser.extensions.externalApp.onePassword.detail": {
-      "extractionState": "manual",
-      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Install the signed 1Password Safari extension with native desktop integration"}}, "ja": {"stringUnit": {"state": "translated", "value": "ネイティブデスクトップ連携に対応した署名済み 1Password Safari 拡張機能をインストール"}}}
-    },
-    "browser.extensions.externalApp.onePassword.name": {
-      "extractionState": "manual",
-      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "1Password for Safari"}}, "ja": {"stringUnit": {"state": "translated", "value": "1Password for Safari"}}}
     },
     "browser.extensions.externalApp.ublockOriginLite.detail": {
       "extractionState": "manual",
@@ -25164,10 +25152,6 @@
     "browser.extensions.localApp.bitwarden.name": {
       "extractionState": "manual",
       "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Bitwarden"}}, "ja": {"stringUnit": {"state": "translated", "value": "Bitwarden"}}}
-    },
-    "browser.extensions.localApp.onePassword.name": {
-      "extractionState": "manual",
-      "localizations": {"en": {"stringUnit": {"state": "translated", "value": "1Password for Safari"}}, "ja": {"stringUnit": {"state": "translated", "value": "1Password for Safari"}}}
     },
     "browser.extensions.localApp.ublockOriginLite.name": {
       "extractionState": "manual",
