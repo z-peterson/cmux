@@ -43,6 +43,11 @@ on:
         required: false
         default: ""
         type: string
+      test_terminal_core_only:
+        description: Run only the CmuxTerminalCore package test suite
+        required: false
+        default: false
+        type: boolean
 
 # Surface tag/platform/nonce in the run title so the dispatcher can match its run
 # by the nonce it passed (gh workflow run does not return a run id).
@@ -93,7 +98,7 @@ jobs:
 
       # --- macOS: build the tagged dev app via the same reload.sh the fleet uses ---
       - name: Build tagged macOS app
-        if: ${{ inputs.platform == 'macos' }}
+        if: ${{ inputs.platform == 'macos' && inputs.test_terminal_core_only == false }}
         id: build_macos
         run: |
           set -euo pipefail
@@ -106,6 +111,12 @@ jobs:
           echo "app_path=$app_path" >> "$GITHUB_OUTPUT"
           mkdir -p artifact
           ( cd "$(dirname "$app_path")" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$app_path")" "$GITHUB_WORKSPACE/artifact/app.zip" )
+
+      - name: Run CmuxTerminalCore package tests
+        if: ${{ inputs.platform == 'macos' && inputs.test_terminal_core_only == true }}
+        run: |
+          set -euo pipefail
+          swift test --package-path Packages/macOS/CmuxTerminalCore
 
       # iOS links the CmuxIrohFFI xcframework (gitignored, built from the Rust
       # crate under Native/cmux-iroh). The macOS path builds it via
