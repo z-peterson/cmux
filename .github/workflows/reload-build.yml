@@ -1,3 +1,9 @@
+URL: https://raw.githubusercontent.com/z-peterson/cmux/autoresearch-build-baseline/.github/workflows/reload-build.yml
+Content-Type: text/plain
+Method: text
+
+---
+
 name: reload-build
 
 # Dispatchable tagged dev-build for the cloud reload scripts' Blacksmith builder.
@@ -59,7 +65,8 @@ concurrency:
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 60
+    # Tagged build plus a cold app-host test compile; the focused test command has its own 30-minute hard bound.
+    timeout-minutes: 75
     env:
       CMUX_CI_XCODE_APP: "/Applications/Xcode_26.3.app"
       # The ghostty CLI helper zig build is skipped; GhosttyKit comes prebuilt.
@@ -112,7 +119,10 @@ jobs:
         if: ${{ inputs.platform == 'macos' }}
         run: |
           set -euo pipefail
-          scripts/ci/run-in-console-session.sh \
+          echo "Focused app-host test hard timeout: 1800s; xcodebuild idle timeout: 300s"
+          CMUX_XCODEBUILD_NONINTERACTIVE_IDLE_TIMEOUT_SECONDS=300 \
+            python3 scripts/ci/run_with_timeout.py --timeout-seconds 1800 -- \
+            scripts/ci/run-in-console-session.sh \
             scripts/ci/run-app-host-xcodebuild.sh \
             -project cmux.xcodeproj -scheme cmux-unit -configuration Debug \
             -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData/cmux-${{ inputs.tag }}" \
